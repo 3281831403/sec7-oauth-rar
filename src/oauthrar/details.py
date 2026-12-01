@@ -48,8 +48,10 @@ def parse_authorization_details(value):
             raise ValueError("each authorization detail must be an object")
         detail = dict(entry)
         type_name = detail.get("type")
-        if not isinstance(type_name, str):
+        if not isinstance(type_name, str) or not type_name:
             raise ValueError("each authorization detail needs a type")
+        if type_name in seen:
+            raise ValueError("duplicate authorization detail type")
         seen.add(type_name)
         out.append(detail)
     return out
@@ -60,16 +62,14 @@ def parse_amount(value, currency):
     if not isinstance(currency, str) or not currency:
         raise ValueError("unsupported currency")
     currency = currency.upper()
+    exponent = CURRENCY_EXPONENT.get(currency)
+    if exponent is None:
+        raise ValueError("unsupported currency")
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         raise ValueError("amount must be a decimal string")
     text = str(value)
     if not text or text != text.strip():
         raise ValueError("amount must not carry whitespace")
-    sign = ""
-    if text[0] in "+-":
-        sign, text = text[0], text[1:]
-    if not text:
-        raise ValueError("amount needs digits")
     if any(char not in "0123456789." for char in text):
         raise ValueError("amount must be decimal digits")
     if text.count(".") > 1:
@@ -77,9 +77,8 @@ def parse_amount(value, currency):
     whole, dot, fraction = text.partition(".")
     if not whole:
         raise ValueError("amount needs a whole part")
-    exponent = CURRENCY_EXPONENT.get(currency, 2)
     if dot and len(fraction) > exponent:
-        fraction = fraction[:exponent]
+        raise ValueError("amount carries too many decimals")
     if exponent and len(fraction) < exponent:
         fraction = fraction + "0" * (exponent - len(fraction))
     if not fraction:
@@ -93,7 +92,7 @@ def canonical_detail(detail):
     if not isinstance(detail, Mapping):
         raise ValueError("detail must be a mapping")
     return json.dumps(
-        dict(detail), ensure_ascii=True
+        dict(detail), sort_keys=True, separators=(",", ":"), ensure_ascii=True
     )
 
 
@@ -101,7 +100,12 @@ def hash_details(details):
     """Bind a detail list to a token through its canonical representation."""
     if not isinstance(details, (list, tuple)) or not details:
         raise ValueError("details must be a non-empty sequence")
-    canonical = json.dumps([dict(item) for item in details])
+    canonical = json.dumps(
+        [dict(item) for item in details],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
     digest = hashlib.sha256(canonical.encode("utf-8")).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
@@ -118,7 +122,11 @@ def validate_detail(detail, policy):
         return {"ok": False, "reason": "type"}
     currency = detail.get("currency")
     amount = detail.get("amount")
-    if not isinstance(currency, str) or not isinstance(amount, (str, int)):
+    if (
+        not isinstance(currency, str)
+        or isinstance(amount, bool)
+        or not isinstance(amount, (str, int))
+    ):
         return {"ok": False, "reason": "shape"}
     try:
         minor = parse_amount(amount, currency)
@@ -128,7 +136,7 @@ def validate_detail(detail, policy):
     if not isinstance(caps, Mapping):
         raise ValueError("max_amount must be a mapping")
     cap = caps.get(currency.upper())
-    if cap is not None and minor >= cap:
+    if cap is not None and minor > cap:
         return {"ok": False, "reason": "limit"}
     return {"ok": True, "reason": None, "minor": minor, "currency": currency.upper()}
 
@@ -149,17 +157,24 @@ def narrow_details(requested, granted):
         if item["type"] not in by_type:
             raise ValueError("granted detail is not in the request")
         original = by_type[item["type"]]
-        currency = str(item.get("currency", "")).upper()
-        if currency != str(original.get("currency", "")).upper():
+        currency = item.get("currency")
+        requested_currency = original.get("currency")
+        if (
+            not isinstance(currency, str)
+            or not isinstance(requested_currency, str)
+            or currency.upper() != requested_currency.upper()
+        ):
             raise ValueError("granted currency differs from the request")
         try:
-            granted_amount = int(item.get("amount", 0))
-            requested_amount = int(original.get("amount", 0))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("amounts must be integers") from exc
+            granted_amount = parse_amount(item.get("amount"), currency)
+            requested_amount = parse_amount(original.get("amount"), requested_currency)
+        except ValueError as exc:
+            raise ValueError("granted amount is not a valid decimal") from exc
         if granted_amount > requested_amount:
             raise ValueError("granted amount exceeds the request")
-        out.append({"type": item["type"], "currency": currency, "amount": granted_amount})
+        out.append(
+            {"type": item["type"], "currency": currency.upper(), "amount": granted_amount}
+        )
     return out
 
 
@@ -176,12 +191,7 @@ def authorize(request, policy, state):
     if not isinstance(allowed, (list, tuple)) or not allowed:
         raise ValueError("policy needs allowed types")
     require_consent = policy.get("require_consent", True)
-    consent = state.setdefault("consent", {})
-    if not isinstance(consent, dict):
-        raise ValueError("state consent must be a mapping")
 
-    if require_consent:
-        consent[user] = "granted"
     try:
         details = parse_authorization_details(request.get("details"))
     except ValueError:
@@ -196,25 +206,31 @@ def authorize(request, policy, state):
             {
                 "type": detail["type"],
                 "currency": verdict["currency"],
-                "amount": verdict["minor"],
+                "amount": detail.get("amount"),
             }
         )
 
-    if require_consent and consent.get(user, "pending") == "denied":
-        return _fail("consent")
+    if require_consent:
+        consent = state.get("consent", {})
+        if not isinstance(consent, Mapping):
+            raise ValueError("state consent must be a mapping")
+        if consent.get(user) == "denied":
+            return _fail("consent")
 
-    granted = [
-        {"type": item["type"], "currency": item["currency"], "amount": item["amount"]}
-        for item in requested
-    ]
+    granted = [dict(item) for item in requested]
     try:
         narrowed = narrow_details(requested, granted)
     except ValueError:
         return _fail("narrow")
 
+    binding = hash_details(narrowed)
+
+    if require_consent:
+        state.setdefault("consent", {})[user] = "granted"
+
     return {
         "ok": True,
         "reason": None,
         "details": narrowed,
-        "hash": hash_details(narrowed),
+        "hash": binding,
     }
